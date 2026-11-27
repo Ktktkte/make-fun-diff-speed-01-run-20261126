@@ -1,4 +1,4 @@
-// Fast drop-in for makefun-diff 1.0.0 (make.fun's own line diff).
+// Fast drop-in for makefun-diff 1.0.0 (make.fun's own line diff), v2.
 //
 // Returns exactly makefun-diff's patch of { old, new } as one JSON string.
 // The rule, from the competition's description and the house baseline's header:
@@ -15,10 +15,14 @@
 // two runs at most 6 kept lines apart sharing a hunk, a line with no newline
 // written with one and followed by a "%" line.
 //
-// Speed: lines are interned to integer ids (one Map lookup per line, integer
-// compares in the hot loop), the search runs on Int32Array V arrays with a
-// flat per-d trace for exact backtracking, and the patch is rendered from the
-// runs. No object is allocated inside the search loop.
+// Speed, v2: lines are interned to integer ids (one Map lookup per line,
+// integer compares in the hot loop); the search keeps one Int32Array row per
+// edit count (no separate V arrays, no flat trace to grow), the two edge
+// diagonals of each step are handled outside the interior loop, and the
+// interior is unrolled two diagonals at a time; the backtrack replays the
+// same choice (deletion wins ties, no step past either text's end) from the
+// rows to recover the exact script. No object is allocated inside the search
+// loop.
 
 const FORMAT = "makefun-diff/1";
 const CONTEXT = 3;
@@ -64,77 +68,150 @@ function tokenizeIds(text, mapN, mapB, idToLine) {
 
 /**
  * The edit-script runs of the middle slices a into b, as [kind, count] in
- * order, by the header's rule. The forward pass stores, for every d and
- * diagonal k, the furthest x reached (or -1 for no path) in a flat trace,
- * and the backtrack replays the same choice (deletion wins ties, no step
- * past either text's end) to recover the exact script.
+ * order, by the header's rule. The forward pass stores, for every edit
+ * count d, the furthest old-line count reached on each diagonal in its own
+ * row (row d holds d+1 entries, diagonal k at column (k+d)/2), and the
+ * backtrack replays the same choice to recover the exact script.
  */
 function myersRuns(a, b) {
   const N = a.length;
   const M = b.length;
   if (N === 0 && M === 0) return [];
-  // V arrays indexed by k + off; both start all -1 (no path) and are only
-  // ever written inside the current step's diagonal range, so a stale entry
-  // outside it is still -1, which is the correct "no path".
-  const W = N + M + 2;
-  const off = W;
-  let Vp = new Int32Array(2 * W + 1).fill(-1);
-  let Vc = new Int32Array(2 * W + 1).fill(-1);
-  // Flat trace: row d starts at d*(d+1)/2 and holds d+1 entries, diagonal k
-  // at column (k+d)/2. It grows by doubling; offsets never move. It starts
-  // sized for the edit counts this competition's cases draw, so it is not
-  // copied while the search runs.
-  let capD = 4096;
-  let trace = new Int32Array(((capD + 1) * (capD + 2)) >> 1);
-  // d = 0: the snake from the first lines on diagonal 0.
+  // rows[d] holds the furthest x on each diagonal after d edits; row 0 is
+  // the snake from the first lines on diagonal 0.
+  const rows = [new Int32Array(1)];
   let x = 0;
   while (x < N && x < M && a[x] === b[x]) x++;
-  Vp[off] = x;
-  trace[0] = x;
+  rows[0][0] = x;
   let D = 0;
   let done = x >= N && x >= M;
   for (let d = 1; d <= N + M && !done; d++) {
-    if (d > capD) {
-      const nc = capD * 2;
-      const nt = new Int32Array(((nc + 1) * (nc + 2)) >> 1);
-      nt.set(trace);
-      trace = nt;
-      capD = nc;
+    const prev = rows[d - 1];
+    const cur = new Int32Array(d + 1);
+    rows[d] = cur;
+    // Diagonal k = -d (column 0): insertion only, from diagonal -d+1.
+    // The deletion's path does not exist here, and the insertion is
+    // allowed while its landing new count is at most M.
+    {
+      const p2 = prev[0];
+      const xi = p2 >= 0 && p2 + d <= M ? p2 : -2;
+      if (xi === -2) {
+        cur[0] = -1;
+      } else {
+        let xx = xi;
+        let yy = xx + d;
+        while (xx < N && yy < M && a[xx] === b[yy]) {
+          xx++;
+          yy++;
+        }
+        cur[0] = xx;
+        if (xx >= N && yy >= M) {
+          D = d;
+          done = true;
+        }
+      }
     }
-    const base = (d * (d + 1)) >> 1;
-    for (let k = -d, i = 0, vi = -d + off; k <= d; k += 2, i++, vi += 2) {
-      const p1 = Vp[vi - 1];
-      const p2 = Vp[vi + 1];
-      // The deletion's reach (one old line past the d-1 point on k-1) and
-      // the insertion's (the d-1 point on k+1, same x); -2 when the step
-      // would move past the end of its text, or no path reaches it. The
-      // reference guards are on the last consumed index (count - 1), so a
-      // deletion is allowed while the d-1 count is below N and an insertion
-      // while its landing new count is at most M.
+    if (!done) {
+      // Interior diagonals, two at a time: for diagonal k the deletion
+      // reaches one old line past the (d-1)-point on k-1 and the insertion
+      // the (d-1)-point on k+1, whichever lies further into the old text,
+      // the deletion when both reach one point; a step past the end of
+      // either text is no candidate. Then the snake follows every run of
+      // lines equal in both as far as it goes.
+      let i = 1;
+      let k = 2 - d;
+      for (; i + 1 < d; i += 2, k += 4) {
+        {
+          const p1 = prev[i - 1];
+          const p2 = prev[i];
+          const xd = p1 >= 0 && p1 < N ? p1 + 1 : -2;
+          const xi = p2 >= 0 && p2 - k <= M ? p2 : -2;
+          if (xd === -2 && xi === -2) {
+            cur[i] = -1;
+          } else {
+            let xx = xd >= xi ? xd : xi;
+            let yy = xx - k;
+            while (xx < N && yy < M && a[xx] === b[yy]) {
+              xx++;
+              yy++;
+            }
+            cur[i] = xx;
+            if (xx >= N && yy >= M) {
+              D = d;
+              done = true;
+              break;
+            }
+          }
+        }
+        if (done) break;
+        {
+          const k2 = k + 2;
+          const i2 = i + 1;
+          const p1 = prev[i2 - 1];
+          const p2 = prev[i2];
+          const xd = p1 >= 0 && p1 < N ? p1 + 1 : -2;
+          const xi = p2 >= 0 && p2 - k2 <= M ? p2 : -2;
+          if (xd === -2 && xi === -2) {
+            cur[i2] = -1;
+          } else {
+            let xx = xd >= xi ? xd : xi;
+            let yy = xx - k2;
+            while (xx < N && yy < M && a[xx] === b[yy]) {
+              xx++;
+              yy++;
+            }
+            cur[i2] = xx;
+            if (xx >= N && yy >= M) {
+              D = d;
+              done = true;
+              break;
+            }
+          }
+        }
+      }
+      for (; i < d && !done; i++, k += 2) {
+        const p1 = prev[i - 1];
+        const p2 = prev[i];
+        const xd = p1 >= 0 && p1 < N ? p1 + 1 : -2;
+        const xi = p2 >= 0 && p2 - k <= M ? p2 : -2;
+        if (xd === -2 && xi === -2) {
+          cur[i] = -1;
+          continue;
+        }
+        let xx = xd >= xi ? xd : xi;
+        let yy = xx - k;
+        while (xx < N && yy < M && a[xx] === b[yy]) {
+          xx++;
+          yy++;
+        }
+        cur[i] = xx;
+        if (xx >= N && yy >= M) {
+          D = d;
+          done = true;
+          break;
+        }
+      }
+    }
+    if (!done) {
+      // Diagonal k = d (column d): deletion only, from diagonal d-1.
+      const p1 = prev[d - 1];
       const xd = p1 >= 0 && p1 < N ? p1 + 1 : -2;
-      const xi = p2 >= 0 && p2 - k <= M ? p2 : -2;
-      if (xd === -2 && xi === -2) {
-        Vc[vi] = -1;
-        trace[base + i] = -1;
-        continue;
-      }
-      let xx = xd >= xi ? xd : xi;
-      let yy = xx - k;
-      while (xx < N && yy < M && a[xx] === b[yy]) {
-        xx++;
-        yy++;
-      }
-      Vc[vi] = xx;
-      trace[base + i] = xx;
-      if (xx >= N && yy >= M) {
-        D = d;
-        done = true;
-        break;
+      if (xd === -2) {
+        cur[d] = -1;
+      } else {
+        let xx = xd;
+        let yy = xx - d;
+        while (xx < N && yy < M && a[xx] === b[yy]) {
+          xx++;
+          yy++;
+        }
+        cur[d] = xx;
+        if (xx >= N && yy >= M) {
+          D = d;
+          done = true;
+        }
       }
     }
-    const t = Vp;
-    Vp = Vc;
-    Vc = t;
   }
   if (!done) throw new Error("diff: the search ended without reaching both ends");
 
@@ -145,14 +222,13 @@ function myersRuns(a, b) {
   let cx = N;
   let cy = M;
   for (let d = D; d >= 1; d--) {
+    const prev = rows[d - 1];
     const k = cx - cy;
-    const base = ((d - 1) * d) >> 1;
     // The predecessor diagonals k-1 and k+1 live on row d-1, which only
     // holds diagonals -(d-1)..(d-1): at the edges (k = -d or k = d) one of
-    // them does not exist, and the flat column formula would wrap into
-    // the previous row, so read -1 (no path) there instead.
-    const p1 = k === -d ? -1 : trace[base + ((k + d - 2) >> 1)];
-    const p2 = k === d ? -1 : trace[base + ((k + d) >> 1)];
+    // them does not exist, so read -1 (no path) there instead.
+    const p1 = k === -d ? -1 : prev[(k + d - 2) >> 1];
+    const p2 = k === d ? -1 : prev[(k + d) >> 1];
     const xd = p1 >= 0 && p1 < N ? p1 + 1 : -2;
     const xi = p2 >= 0 && p2 - k <= M ? p2 : -2;
     let del;

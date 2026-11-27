@@ -46,3 +46,41 @@ the baseline), one still verifying.
 - Determinism: 2× runs byte-identical; /tmp-cwd test exit 0; grader-style
   2× as uid 65534 byte-identical (run before submitting).
 - Repo size is a few KB (limit 1 MiB).
+
+## v2 (this commit)
+
+- Why: v1 ranked 427/1,064 at first, then drifted to 940/2,001 as the field
+  doubled — outside the top-1,000 buffer (800). Same entry shape, faster
+  Myers.
+- Profiling the practice set (warm, node 24): tokenize ~25–35 ms/case,
+  Myers ~180–230 ms/case, render ~4–14 ms — the search is the hot path
+  (~7.2M diagonal visits per case, ~30 ns each; the snakes are only ~28k
+  steps). So v2 attacks the search loop only.
+- What changed in solve.js (fresh code, same rule): the V arrays and the
+  flat trace are gone — one Int32Array row per edit count d (row d holds
+  d+1 entries, diagonal k at column (k+d)/2), each step reads its two
+  predecessors from row d-1, so there is no base arithmetic and no array
+  growth; the two edge diagonals are handled outside the interior loop;
+  the interior is unrolled two diagonals at a time. The backtrack replays
+  the same choice (deletion wins ties, no step past either text's end)
+  from the rows to recover the exact script. Tokenize and render are the
+  v1 code, unchanged.
+- Rejected (measured or proven, not guessed): a hash-based tokenizer
+  (893 ms vs 642 ms — V8's native split + string Map is faster than a
+  charCodeAt hash loop); a flat backing store with subarray row views
+  (610 ms vs 509 ms search — views cost more than independent rows);
+  bit-parallel Myers (tie-break equivalence to the greedy's deletion-wins
+  rule unproven, BigInt ops not obviously faster than ~19 ns/visit);
+  bidirectional / linear-space Myers (the meeting point may pick a
+  different shortest script); patience/anchor reduction (a line unique in
+  both texts need not be kept by the greedy's script).
+- Verification: fuzz vs the reference `diffPatch` — 5,962 cases per seed
+  (edges, small random, tiny-alphabet tie-heavy, large 1,500–3,000 lines,
+  reversal/rotation), two seeds, plus 6 full practice-scale cases
+  (20k–30k lines, 3,000–4,000 edits) — 0 mismatches, and v2's output
+  equals v1's on every case. Practice set: all 4 answers identical to the
+  kit's expected.json, identical to v1.
+- Speed (local, node 24, `--no-incremental-marking`, in-process, warm,
+  best of 5): v1 989 ms vs v2 660 ms for the 4-case practice set — about
+  33% faster (search-only best: 509 ms vs 799 ms, ~36% faster).
+- `main.ts` (the house driver) is unchanged.
